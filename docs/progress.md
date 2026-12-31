@@ -1,0 +1,5 @@
+# SDD ledger — plan: /Users/attek/ai/call-handler/docs/superpowers/plans/2026-12-31-general-call-handler.md
+Pre-flight: shared interfaces checked (Tenant/ToolSpec T2→T3,T4,T6,T7; call_tool T3→T4; CallLog T5→T6,T7; run_call T6→T7). Ruling: Postgres pools are async (AsyncConnectionPool) everywhere — spec/plan agree — low cost.
+Ruling: work directly on main of the brand-new repo (no prior branch exists; user asked for a new repo) — nothing to protect — trivial.
+Ruling: user wants /compact after every task; I cannot run it myself, so I stop after each task and ask the user to run /compact — costs a pause per task.
+Task 1: complete (commits cfb0dbd..d4e762a, tests: uv run pytest -q → 2 passed in 0.40s)
