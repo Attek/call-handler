@@ -8,3 +8,4 @@ Task 3: complete (commits 9d39cd4..9af2e14, tests: uv run pytest -q → 12 passe
 Task 4: complete (commits b70a31f..f4315bc, tests: uv run pytest -q → 19 passed in 0.31s)
 Task 5: complete (commits c7039ff..4c31db9, tests: uv run pytest -q → 21 passed in 0.36s)
 Task 6: complete (commits 1088c31..09ad94d, tests: uv run pytest -q → 25 passed in 1.40s)
+Task 7: complete (commits 2db1acd..a46d5e1, tests: uv run pytest -q → 31 passed in 1.55s)
