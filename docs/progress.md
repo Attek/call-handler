@@ -4,3 +4,4 @@ Ruling: work directly on main of the brand-new repo (no prior branch exists; use
 Ruling: user wants /compact after every task; I cannot run it myself, so I stop after each task and ask the user to run /compact — costs a pause per task.
 Task 1: complete (commits cfb0dbd..d4e762a, tests: uv run pytest -q → 2 passed in 0.40s)
 Task 2: complete (commits 9646d15..3e942f8, tests: uv run pytest -q → 6 passed in 0.46s)
+Task 3: complete (commits 9d39cd4..9af2e14, tests: uv run pytest -q → 12 passed in 0.33s)
