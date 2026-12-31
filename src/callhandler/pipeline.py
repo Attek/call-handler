@@ -20,13 +20,13 @@ from pipecat.transports.websocket.fastapi import (
 )
 from pipecat.workers.runner import WorkerRunner
 
+from callhandler import telnyx
 from callhandler.calllog import CallLog
 from callhandler.providers import Providers
 from callhandler.settings import Settings
 from callhandler.tenants import Tenant
 from callhandler.tools import CallContext, build_tool_definitions, dispatch
 
-TELNYX_API = "https://api.telnyx.com/v2"
 SAMPLE_RATE = 8000
 
 
@@ -57,12 +57,9 @@ def _tools_schema(tenant: Tenant) -> ToolsSchema:
 async def _telnyx_transfer(
     deps: CallDeps, call_control_id: str, to_number: str
 ) -> bool:
-    resp = await deps.client.post(
-        f"{TELNYX_API}/calls/{call_control_id}/actions/transfer",
-        headers={"Authorization": f"Bearer {deps.settings.telnyx_api_key}"},
-        json={"to": to_number},
+    return await telnyx.transfer(
+        deps.client, deps.settings.telnyx_api_key, call_control_id, to_number
     )
-    return resp.is_success
 
 
 async def run_call(websocket, tenant: Tenant, call_id: str, deps: CallDeps) -> None:
