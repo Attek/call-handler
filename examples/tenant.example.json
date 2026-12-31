@@ -1,0 +1,30 @@
+{
+  "id": "pizza",
+  "phone_number": "+3612345678",
+  "system_prompt": "Te a Pizzéria telefonos asszisztense vagy. Üdvözöld a hívót, jelezd, hogy mesterséges intelligencia vagy és a hívás feldolgozás céljából naplózott. Segíts pizzát rendelni.",
+  "language": "hu",
+  "stt": "deepgram",
+  "tts": "elevenlabs",
+  "tts_voice": "REPLACE_WITH_VOICE_ID",
+  "llm": "claude",
+  "webhook_secret": "change-me",
+  "transfer_number": "+3612345679",
+  "tools": [
+    {
+      "name": "lookup_menu",
+      "description": "Az étlap és az árak lekérdezése.",
+      "parameters": {"type": "object", "properties": {}},
+      "webhook_url": "http://localhost:9000/lookup_menu"
+    },
+    {
+      "name": "place_order",
+      "description": "Rendelés leadása a megadott tételekkel.",
+      "parameters": {
+        "type": "object",
+        "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+        "required": ["items"]
+      },
+      "webhook_url": "http://localhost:9000/place_order"
+    }
+  ]
+}

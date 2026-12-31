@@ -26,6 +26,7 @@ from callhandler.providers import Providers
 from callhandler.settings import Settings
 from callhandler.tenants import Tenant
 from callhandler.tools import CallContext, build_tool_definitions, dispatch
+from callhandler.webhook import ToolResult
 
 SAMPLE_RATE = 8000
 
@@ -60,6 +61,17 @@ async def _telnyx_transfer(
     return await telnyx.transfer(
         deps.client, deps.settings.telnyx_api_key, call_control_id, to_number
     )
+
+
+async def run_tool(
+    tenant: Tenant, call_ctx: CallContext, calllog: CallLog, name: str, arguments: dict
+) -> ToolResult:
+    started = time.monotonic()
+    result = await dispatch(tenant, call_ctx, name, arguments)
+    await calllog.add_tool_call(
+        call_ctx.call_id, name, arguments, result.ok, int((time.monotonic() - started) * 1000)
+    )
+    return result
 
 
 async def run_call(websocket, tenant: Tenant, call_id: str, deps: CallDeps) -> None:
@@ -142,14 +154,8 @@ async def _run_call(websocket, tenant: Tenant, call_id: str, deps: CallDeps) -> 
     )
 
     async def on_function_call(params) -> None:
-        started = time.monotonic()
-        result = await dispatch(tenant, call_ctx, params.function_name, params.arguments)
-        await calllog.add_tool_call(
-            call_id,
-            params.function_name,
-            params.arguments,
-            result.ok,
-            int((time.monotonic() - started) * 1000),
+        result = await run_tool(
+            tenant, call_ctx, calllog, params.function_name, params.arguments
         )
         await params.result_callback(
             result.data if result.ok else {"error": result.error}
