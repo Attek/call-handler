@@ -4,22 +4,156 @@
 
 Technológia: Python 3.12, [Pipecat](https://github.com/pipecat-ai/pipecat), FastAPI/uvicorn, PostgreSQL, Docker.
 
+## Tartalom
+
+- [Mit csinál, kinek jó?](#mit-csinál-kinek-jó)
+- [Architektúra](#architektúra)
+- [Működés](#működés) (hívás folyamata, pipeline, tool-ok, hibakezelés)
+- [Webhook szerződés](#webhook-bérlői-tool-szerződés)
+- [Adatmodell és naplózás](#naplózás-és-adatvédelem)
+- [Kódszerkezet](#kódszerkezet), [Konfiguráció](#konfiguráció), [Futtatás](#futtatás-lokálisan), [Tesztek](#tesztek)
+
+## Mit csinál, kinek jó?
+
+A szolgáltatás egy **telefonos AI asszisztens motorja**. Valaki felhív egy telefonszámot, az AI magyarul beszélget vele, és közben a háttérben meghívja az üzlet saját rendszerét (pl. étlap lekérdezés, rendelés rögzítése). Ha az AI nem tud segíteni, átkapcsolja a hívót egy emberre.
+
+- **Többbérlős:** egy futó példány több üzletet (bérlőt) szolgál ki. Mindegyiknek saját telefonszáma, promptja, hangja és tool-jai vannak.
+- **Bérlőfüggetlen:** a motor nem tud az üzleti logikáról. Azt a bérlő alkalmazása valósítja meg egyszerű, aláírt HTTP webhookokon keresztül.
+- **Cserélhető szolgáltatók:** STT, TTS és LLM bérlőnként választható (Deepgram, ElevenLabs, Azure, Claude, OpenAI).
+- **Hangot nem tárol**, csak metaadatot, átiratot és időzítéseket.
+
+| Szereplő | Mit csinál |
+|---|---|
+| **Hívó** | felhívja a bérlő telefonszámát |
+| **Telnyx** | telefonszám, hívásfogadás, hang-stream (WebSocket), átkapcsolás |
+| **call-handler** (ez a repo) | beszélgetés vezérlése: STT → LLM → TTS, tool-ok, naplózás |
+| **Bérlő alkalmazása** | üzleti logika (étlap, rendelés…) webhook végpontokon |
+| **STT / TTS / LLM szolgáltatók** | beszédfelismerés, beszédszintézis, értelmezés és válasz |
+
+## Architektúra
+
+```mermaid
+flowchart LR
+    Caller(["📞 Hívó"]) -- PSTN --> Telnyx["Telnyx<br/>(telefonszám, TeXML)"]
+
+    subgraph CH["call-handler (FastAPI + Pipecat)"]
+        direction TB
+        Voice["POST /telnyx/voice<br/>bérlő keresés + naplózás"]
+        Stream["WS /telnyx/stream/{CallSid}<br/>hang-stream"]
+        Pipe["Pipecat pipeline<br/>STT → LLM → TTS"]
+        Tools["tools.py<br/>tool dispatch"]
+        Voice -. "pending[CallSid]" .-> Stream
+        Stream --> Pipe
+        Pipe <--> Tools
+    end
+
+    DB[("PostgreSQL<br/>tenants, calls,<br/>call_events")]
+    Tenant["Bérlő alkalmazása<br/>(webhook végpontok)"]
+    AI["STT / TTS / LLM<br/>szolgáltatók"]
+
+    Telnyx -- "1. TeXML webhook" --> Voice
+    Voice -- "&lt;Connect&gt;&lt;Stream&gt; válasz" --> Telnyx
+    Telnyx <-- "2. WebSocket, PCMU 8 kHz" --> Stream
+    Pipe <--> AI
+    Tools -- "HTTP POST + HMAC" --> Tenant
+    Tools -- "átkapcsolás (REST)" --> Telnyx
+    Voice --> DB
+    Pipe --> DB
+```
+
 ## Működés
 
+### Egy hívás időrendben
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor H as Hívó
+    participant T as Telnyx
+    participant C as call-handler
+    participant DB as PostgreSQL
+    participant AI as STT / LLM / TTS
+    participant B as Bérlő alkalmazása
+
+    H->>T: hívás a bérlő számára
+    T->>C: POST /telnyx/voice (To, From, CallSid)
+    C->>DB: bérlő keresése a To szám alapján
+    alt ismeretlen szám
+        C-->>T: TeXML: bocsánatkérés + Hangup
+    else bérlő megvan
+        C->>DB: calls sor (start)
+        C-->>T: TeXML: Connect/Stream wss://…/telnyx/stream/{CallSid}
+        T->>C: WebSocket megnyitása
+        C->>C: pipeline indul (bérlő STT/TTS/LLM, prompt, tool-ok)
+        loop beszélgetés
+            H->>T: beszéd
+            T->>C: hang (PCMU 8 kHz)
+            C->>AI: STT → LLM
+            opt az LLM tool-t hív
+                C->>B: POST webhook_url (HMAC aláírással)
+                B-->>C: JSON objektum
+                C->>AI: tool-eredmény az LLM-nek
+            end
+            AI-->>C: válasz szöveg → TTS hang
+            C-->>T: hang vissza
+            T-->>H: az AI válasza
+            C->>DB: átirat, tool-hívás, időzítés (call_events)
+        end
+        H->>T: letesz
+        C->>DB: calls.ended_at, end_reason
+    end
 ```
-Hívó ──PSTN──▶ Telnyx szám ──TeXML webhook──▶ POST /telnyx/voice
-                    │                              │ (bérlő keresése a hívott szám alapján,
-                    │                              │  hívás naplózása, <Connect><Stream> válasz)
-                    └──WebSocket média-stream──▶ /telnyx/stream/{CallSid}
-                                                   │
-                       Telnyx serializer (PCMU 8 kHz)
-                                                   ▼
-                   STT ─▶ felhasználói aggregátor ─▶ LLM ─▶ TTS ─▶ Telnyx (hang vissza)
-                                                   │
-                                     tool call ◀───┘
-                                        │
-              beépített: transfer_to_human, end_call
-              bérlői:    HTTP POST + HMAC aláírás ─▶ a bérlő alkalmazása
+
+### A hang útja (pipeline)
+
+A `pipeline.py` minden híváshoz külön Pipecat pipeline-t épít a bérlő beállításaiból.
+
+```mermaid
+flowchart LR
+    In["transport.input<br/>Telnyx → PCM"] --> STT["STT<br/>beszédfelismerés"]
+    STT --> UA["user aggregator<br/>felhasználói kör"]
+    UA --> LLM["LLM<br/>+ tool-ok"]
+    LLM --> TTS["TTS<br/>beszédszintézis"]
+    TTS --> Out["transport.output<br/>PCM → Telnyx"]
+    Out --> AA["assistant aggregator<br/>asszisztens kör"]
+
+    UA -. átirat .-> Log[("call_events")]
+    AA -. átirat .-> Log
+    LLM -. "tool call" .-> Disp["tools.dispatch"]
+    Disp -. eredmény .-> LLM
+    Obs["UserBotLatencyObserver"] -. "user→bot ms" .-> Log
+```
+
+### Tool hívások (dispatch)
+
+```mermaid
+flowchart TD
+    Call["LLM függvényhívás<br/>(név + argumentumok)"] --> Q{"Melyik tool?"}
+    Q -- transfer_to_human --> Tr["Telnyx REST: átkapcsolás<br/>a bérlő transfer_number-ére"]
+    Q -- end_call --> End["EndFrame a pipeline-ba<br/>→ hívás bontása"]
+    Q -- "bérlői tool" --> WH["aláírt HTTP POST<br/>a tool webhook_url-jére"]
+    Q -- ismeretlen --> Err["hiba: unknown tool"]
+    Tr --> Res["ToolResult"]
+    End --> Res
+    WH --> Res
+    Err --> Res
+    Res --> Log["calls/call_events: tool hívás,<br/>siker, időtartam (ms)"]
+    Res --> LLM["eredmény vagy {error} az LLM-nek"]
+```
+
+### Hibakezelés
+
+```mermaid
+flowchart TD
+    E["A pipeline kivételt dob<br/>(pl. hiányzó API kulcs, szolgáltatói hiba)"] --> L["hiba naplózása<br/>(pipeline failed)"]
+    L --> C{"van transfer_number<br/>és TELNYX_API_KEY?"}
+    C -- nem --> N["naplózás: caller not transferred"]
+    C -- igen --> T["átkapcsolás a Telnyx API-n"]
+    T -- sikeres --> Done["a hívó emberhez kerül"]
+    T -- sikertelen --> N
+    N --> Cl["WebSocket lezárása"]
+    Done --> Cl
+    Cl --> End["calls.end_reason = error"]
 ```
 
 ### Egy hívás lépései
@@ -43,6 +177,24 @@ Hívó ──PSTN──▶ Telnyx szám ──TeXML webhook──▶ POST /telny
 {"tenant_id": "pizza", "call_id": "...", "tool": "place_order", "arguments": {"items": ["margherita"]}}
 ```
 
+```mermaid
+sequenceDiagram
+    participant C as call-handler
+    participant B as Bérlő alkalmazása
+
+    C->>B: POST webhook_url<br/>X-Timestamp, X-Signature
+    Note over B: aláírás és időbélyeg ellenőrzése
+    alt 2xx + JSON objektum
+        B-->>C: {...} → az LLM megkapja
+    else 5xx / hálózati hiba
+        B--xC: hiba
+        C->>B: egy újrapróbálás (összesen 2 kísérlet)
+        B-->>C: válasz vagy végső hiba
+    else 4xx
+        B-->>C: hiba, nincs újrapróbálás
+    end
+```
+
 Fejlécek: `X-Timestamp` (unix másodperc) és `X-Signature` = `HMAC-SHA256(webhook_secret, "<timestamp>.<nyers törzs>")` hexben. A fogadó oldalnak ellenőriznie kell az aláírást és az időbélyeg frissességét (a példában ±300 s).
 
 Válasz: 2xx és JSON **objektum**; ezt kapja meg az LLM tool-eredményként. Szabályok:
@@ -52,6 +204,32 @@ Válasz: 2xx és JSON **objektum**; ezt kapja meg az LLM tool-eredményként. Sz
 - időkorlát: `WEBHOOK_TIMEOUT_S` (alap 5 s).
 
 ### Naplózás és adatvédelem
+
+```mermaid
+erDiagram
+    tenants {
+        text id PK
+        text phone_number UK "E.164"
+        jsonb config "prompt, szolgáltatók, tool-ok, titkok"
+    }
+    calls {
+        text call_id PK "Telnyx CallSid"
+        text tenant_id
+        text from_number
+        timestamptz started_at
+        timestamptz ended_at
+        text end_reason "hangup | error"
+    }
+    call_events {
+        bigserial id PK
+        text call_id FK
+        text kind "turn, tool_call, timing, error"
+        jsonb data
+        timestamptz at
+    }
+    tenants ||--o{ calls : "fogadja"
+    calls ||--o{ call_events : "eseményei"
+```
 
 A rendszer **hangot nem tárol**. Naplózza: a hívás metaadatait (`calls`), a beszélgetés átiratát, a tool hívásokat, az időzítéseket (user→bot késleltetés) és a hibákat (`call_events`). A `purge-logs` parancs a `LOG_RETENTION_DAYS`-nál régebbi hívásokat törli. A rendszerpromptban érdemes jelezni a hívónak, hogy AI-val beszél és a hívás naplózott (lásd `examples/tenant.example.json`).
 
@@ -169,6 +347,19 @@ curl localhost:8000/healthz
 ```
 
 Figyelem: a `docker-compose.yml` és a `docker-compose.dev.yml` azonos alapértelmezett projektnevet használ, ezért az egyik `down` parancsa a másik adatbázisát is leállíthatja. Az egyikhez használj `-p <név>` kapcsolót.
+
+Éles topológia:
+
+```mermaid
+flowchart LR
+    Telnyx["Telnyx<br/>TeXML + WSS"] -- "HTTPS / WSS :443" --> Caddy
+    subgraph VPS["EU VPS (Docker Compose)"]
+        Caddy["Caddy<br/>TLS, reverse proxy"] -- "127.0.0.1:8000" --> App["app<br/>callhandler serve"]
+        App --> DB[("db<br/>postgres:16<br/>volume: pgdata")]
+        Cron["cron"] -. "pg_dump (napi)<br/>purge-logs (napi)" .-> DB
+    end
+    App -- HTTPS --> Ext["STT / TTS / LLM<br/>+ bérlői webhookok"]
+```
 
 Éles telepítés (VPS, Caddy TLS, Telnyx beállítás, cron mentés, első tesztcsengetés ellenőrzőlista): `docs/deploy.md`.
 
